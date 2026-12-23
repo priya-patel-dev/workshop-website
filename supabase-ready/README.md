@@ -5,7 +5,7 @@ Static site (HTML + JS) that talks to Supabase. No server of your own to run.
 ## Setup, in order
 
 1. **Create a Supabase project** (free plan is fine to start).
-2. **Run `schema.sql`**: Supabase dashboard > SQL Editor > paste > Run.
+2. **Run `schema.sql`**: Supabase dashboard > SQL Editor > paste > Run. *(If upgrading an existing database, run `security_hardening.sql` instead.)*
 3. **Auth settings** (Authentication section of the dashboard):
    - Keep the Email provider on.
    - Set the Site URL to the address where you will host the site.
