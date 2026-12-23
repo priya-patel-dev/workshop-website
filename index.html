@@ -167,14 +167,16 @@ mark{border-radius:4px;padding:0 .2em;color:inherit}
 <footer><div class="wrap"><span>&copy; start.here &middot; a student-led learning community</span></div></footer>
 
 <script src="config.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js" integrity="sha384-TcHRA3zBbn+Lexh5n+Oil4guNPOS3rjNDpGRAN46u/s/mB2IZ50ceC6TYDU2yvgK" crossorigin="anonymous"></script>
 <script>
 (function(){
 "use strict";
 
 var C = window.APP_CONFIG || {};
 var sb = (window.supabase && C.SUPABASE_URL && C.SUPABASE_KEY)
-  ? window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_KEY)
+  ? window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_KEY, {
+      auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true, autoRefreshToken: true }
+    })
   : null;
 
 var S = {
@@ -205,15 +207,45 @@ window.go = go;
 function pad2(n){ return (n < 10 ? "0" : "") + n; }
 function fmt(t){ return t ? new Date(t).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) : "Date to be announced"; }
 function isAdmin(){ return !!(S.profile && S.profile.role === "admin"); }
+function safeUrl(raw){
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    var u = new URL(raw.trim());
+    return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+function safeDecode(raw){
+  try { return decodeURIComponent(raw.replace(/\+/g, " ")); }
+  catch (e) { return "Authentication error. Please try again."; }
+}
+function clearLocalNotes(uid){
+  if (!uid) return;
+  try {
+    var prefix = "start_here_notes_" + uid + "_";
+    var keys = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.indexOf(prefix) === 0) keys.push(k);
+    }
+    keys.forEach(function(k){ localStorage.removeItem(k); });
+  } catch (e) {}
+}
 function isSessionCompleted(s, doneMap){
   if (!s) return false;
-  if (s.is_completed) return true;
-  if (s.description && (s.description.indexOf("[COMPLETED]") !== -1 || s.description.indexOf("<!--status:completed-->") !== -1)) return true;
+  if (s.is_completed === true) return true;
   if (doneMap && doneMap[s.id]) return true;
   return false;
 }
 function cleanSessionDesc(desc){
   return (desc || "").replace(/\[COMPLETED\]/g, "").replace(/<!--status:completed-->/g, "").trim();
+}
+function splitSubtopics(desc){
+  var clean = cleanSessionDesc(desc);
+  if (!clean) return [];
+  var sep = (clean.indexOf("\n") !== -1 || clean.indexOf("·") !== -1) ? /[·\n]/ : /,/;
+  return clean.split(sep).map(function(t){ return t.trim(); }).filter(Boolean);
 }
 
 function h(tag, props){
@@ -275,12 +307,15 @@ async function refreshAuth(){
 }
 
 async function signOut(){
+  var prevUid = S.user ? S.user.id : null;
   if (sb) {
     try { await sb.auth.signOut(); } catch(e){}
   }
+  clearLocalNotes(prevUid);
   S.user = null;
   S.profile = null;
   S.needPw = false;
+  S.open = {};
   hud();
   go("");
   say("Signed out.");
@@ -457,17 +492,14 @@ function authView(mode){
         return setMsg(msg, res.error.message, true);
       }
 
-      // If user session is created immediately:
-      await refreshAuth();
-      if (!S.user) {
-        // Fallback: sign in with password to obtain active session
-        var signRes = await sb.auth.signInWithPassword({ email: sEmail, password: sPassword });
-        if (!signRes.error) await refreshAuth();
+      if (res.data && res.data.session) {
+        await refreshAuth();
+        hud();
+        go("workshops");
+        say("Account created! Welcome, " + sName + ".");
+      } else {
+        setMsg(msg, "Account created! Please check your email to confirm your address before signing in.", false);
       }
-
-      hud();
-      go("workshops");
-      say("Account created! Welcome, " + sName + ".");
     });
 
   } else {
@@ -483,12 +515,12 @@ function authView(mode){
       setMsg(msg, "Sending reset link...");
       if (!sb) return setMsg(msg, "Database connection not ready.", true);
       var res = await sb.auth.resetPasswordForEmail(email, {
-        redirectTo: window.location.origin
+        redirectTo: window.location.origin + window.location.pathname
       });
       if (res.error) {
         return setMsg(msg, res.error.message, true);
       }
-      setMsg(msg, "Reset link sent! Please check your email inbox.", false);
+      setMsg(msg, "If an account exists for that email, a reset link has been sent.", false);
     });
   }
 
@@ -506,7 +538,7 @@ function authView(mode){
           var r = await sb.auth.signInWithOAuth({
             provider: "google",
             options: {
-              redirectTo: window.location.origin
+              redirectTo: window.location.origin + window.location.pathname
             }
           });
           if (r.error) {
@@ -565,9 +597,14 @@ async function workshopsView(){
     var res = await Promise.all([
       sb.from("workshops").select("*").eq("published", true).order("level_no"),
       sb.from("enrollments").select("workshop_id").eq("user_id", uid),
-      sb.from("sessions").select("id,workshop_id,description"),
+      sb.from("sessions").select("id,workshop_id,is_completed"),
       sb.from("session_progress").select("session_id").eq("user_id", uid)
     ]);
+
+    // Backward compatibility if security_hardening.sql has not been run yet
+    if (res[2].error && (res[2].error.code === "42703" || String(res[2].error.message || "").indexOf("is_completed") !== -1)) {
+      res[2] = await sb.from("sessions").select("id,workshop_id");
+    }
 
     for (var i = 0; i < res.length; i++) {
       if (res[i].error) throw res[i].error;
@@ -594,6 +631,7 @@ async function workshopsView(){
     };
 
     var grid = h("div", {class:"wgrid"});
+    S.open = {};
 
     workshops.forEach(function(w, idx){
       var unlocked = (idx === 0) || isWorkshopDone(workshops[idx - 1]);
@@ -605,6 +643,7 @@ async function workshopsView(){
         ]));
         return;
       }
+      S.open[w.id] = true;
 
       var tot = totalSessions[w.id] || 0;
       var comp = doneSessions[w.id] || 0;
@@ -682,19 +721,26 @@ function compPanel(c, mine){
   form.append(h("button", {class:"btn", type:"submit"}, (mine ? "Update" : "Submit") + " ▶"), msg);
   form.addEventListener("submit", async function(ev){
     ev.preventDefault();
-    var a = {};
-    form.querySelectorAll("[data-key]").forEach(function(el){ a[el.dataset.key] = el.value.trim(); });
+    var allowedKeys = Object.create(null);
+    (c.fields || []).forEach(function(f){ if (f && f.key) allowedKeys[f.key] = true; });
+    var a = Object.create(null);
+    form.querySelectorAll("[data-key]").forEach(function(el){
+      var key = el.dataset.key;
+      if (allowedKeys[key]) a[key] = el.value.trim();
+    });
     setMsg(msg, "Saving submission...");
     var res = await sb.from("submissions").upsert({
       competition_id: c.id,
       user_id: S.user.id,
-      answers: a,
-      updated_at: new Date().toISOString()
+      answers: a
     }, { onConflict: "competition_id,user_id" });
 
     if (res.error) {
       setMsg(msg, res.error.message, true);
     } else {
+      if (_workshopCache && _workshopCache.submissionsMap) {
+        _workshopCache.submissionsMap[c.id] = { competition_id: c.id, user_id: S.user.id, answers: a };
+      }
       setMsg(msg, "Submitted ✓ — editable until competition closes.", false);
     }
   });
@@ -722,11 +768,18 @@ async function workshopView(wid, subview, sessionParam){
 
   try {
     if (!cached) {
+      if (!isAdmin() && !S.open[wid]) {
+        return go("workshops");
+      }
       try {
-        await sb.from("enrollments").upsert({
+        var enrRes = await sb.from("enrollments").upsert({
           user_id: uid,
           workshop_id: wid
         }, { onConflict: "user_id,workshop_id", ignoreDuplicates: true });
+        if (enrRes.error && !isAdmin()) {
+          say("This level is currently locked.");
+          return go("workshops");
+        }
       } catch(e){
         console.warn("Enrollment ensure notice:", e);
       }
@@ -765,15 +818,16 @@ async function workshopView(wid, subview, sessionParam){
       }
 
       var doubts = [];
+      var doubtsTableMissing = false;
       try {
         var dRes = await sb.from("doubts").select("*").eq("workshop_id", wid).order("created_at", { ascending: false });
         if (!dRes.error && dRes.data) {
           doubts = dRes.data;
-        } else {
-          doubts = JSON.parse(localStorage.getItem("start_here_doubts_" + wid) || "[]");
+        } else if (dRes.error && (dRes.error.code === "PGRST205" || String(dRes.error.message || "").indexOf("doubts") !== -1)) {
+          doubtsTableMissing = true;
         }
       } catch(e){
-        try { doubts = JSON.parse(localStorage.getItem("start_here_doubts_" + wid) || "[]"); } catch(err2){ doubts = []; }
+        doubtsTableMissing = true;
       }
 
       cached = {
@@ -785,7 +839,8 @@ async function workshopView(wid, subview, sessionParam){
         doneMap: doneMap,
         comps: comps,
         submissionsMap: submissionsMap,
-        doubts: doubts
+        doubts: doubts,
+        doubtsTableMissing: doubtsTableMissing
       };
       _workshopCache = cached;
     }
@@ -803,14 +858,16 @@ async function workshopView(wid, subview, sessionParam){
         var dRes = await sb.from("doubts").select("*").eq("workshop_id", wid).order("created_at", { ascending: false });
         if (!dRes.error && dRes.data) {
           cached.doubts = dRes.data;
+          cached.doubtsTableMissing = false;
           doubts = cached.doubts;
           return;
         }
+        if (dRes.error && (dRes.error.code === "PGRST205" || String(dRes.error.message || "").indexOf("doubts") !== -1)) {
+          cached.doubtsTableMissing = true;
+        }
       } catch(e){}
-      try {
-        cached.doubts = JSON.parse(localStorage.getItem("start_here_doubts_" + wid) || "[]");
-        doubts = cached.doubts;
-      } catch(e){ cached.doubts = []; doubts = []; }
+      cached.doubts = cached.doubts || [];
+      doubts = cached.doubts;
     }
 
     // Determine active session index
@@ -844,16 +901,17 @@ async function workshopView(wid, subview, sessionParam){
       }
       var currentlyDone = isSessionCompleted(s, doneMap);
       var newDone = !currentlyDone;
-      var clean = cleanSessionDesc(s.description);
-      var updatedDesc = newDone ? clean + "\n[COMPLETED]" : clean;
 
       say("Updating session status...");
-      var updRes = await sb.from("sessions").update({ description: updatedDesc }).eq("id", s.id);
+      var updRes = await sb.from("sessions").update({ is_completed: newDone }).eq("id", s.id);
       if (updRes.error) {
-        say("Error updating session: " + updRes.error.message);
+        var msg = (updRes.error.code === "42703" || String(updRes.error.message || "").indexOf("is_completed") !== -1)
+          ? "Run supabase-ready/security_hardening.sql in Supabase SQL Editor first to add sessions.is_completed."
+          : "Error updating session: " + updRes.error.message;
+        say(msg, 5500);
         return;
       }
-      s.description = updatedDesc;
+      s.is_completed = newDone;
       if (newDone) {
         doneMap[s.id] = true;
         say("Session " + pad2(s.position) + " marked completed for cohort! ✓");
@@ -896,15 +954,15 @@ async function workshopView(wid, subview, sessionParam){
         progressPct
       );
 
-      // Top Task Navigation Bar with Coming Soon indicators
+      // Top Task Navigation Bar — all modules enabled
       var sNum = activeSessionIdx + 1;
       var navItems = [
         { id:"tree", label:"🗺️ Roadmap", hash:"#workshop-" + wid + "/tree" },
         { id:"session", label:"💻 Session " + pad2(sNum) + " Details", hash:"#workshop-" + wid + "/session/" + sNum },
-        { id:"notes", label:"📝 Study Notes", sub:"(Soon)", hash:"#workshop-" + wid + "/notes/" + sNum },
-        { id:"doubts", label:"❓ Doubts", sub:"(Soon)", hash:"#workshop-" + wid + "/doubts/" + sNum },
-        { id:"live", label:live ? "🔴 Live Broadcast" : "📺 Live Stream", sub:live ? "" : "(Soon)", hash:"#workshop-" + wid + "/live" },
-        { id:"challenge", label:"🏆 Challenge", sub:"(Soon)", hash:"#workshop-" + wid + "/challenge" }
+        { id:"notes", label:"📝 Study Notes", hash:"#workshop-" + wid + "/notes/" + sNum },
+        { id:"doubts", label:"❓ Doubts", hash:"#workshop-" + wid + "/doubts/" + sNum },
+        { id:"live", label:live ? "🔴 Live Broadcast" : "📺 Live Stream", hash:"#workshop-" + wid + "/live" },
+        { id:"challenge", label:"🏆 Challenge", hash:"#workshop-" + wid + "/challenge" }
       ];
 
       var navBar = h("div", {class:"workshop-nav"},
@@ -954,7 +1012,7 @@ async function workshopView(wid, subview, sessionParam){
           var isCurrent = (idx === activeSessionIdx);
           var nodeClass = "tree-node" + (isDone ? " done" : isCurrent ? " active" : "");
           var cleanDesc = cleanSessionDesc(s.description);
-          var subtopics = cleanDesc.split(/[·,\n]/).map(function(t){ return t.trim(); }).filter(Boolean);
+          var subtopics = splitSubtopics(s.description);
 
           return h("div", {class:nodeClass, onclick:function(){ location.hash = "workshop-" + wid + "/session/" + (idx + 1); }},
             h("div", {class:"tree-node-top"},
@@ -992,7 +1050,7 @@ async function workshopView(wid, subview, sessionParam){
         } else {
           var isCurrDone = isSessionCompleted(curr, doneMap);
           var cleanDesc = cleanSessionDesc(curr.description);
-          var subtopics = cleanDesc.split(/[·,\n]/).map(function(t){ return t.trim(); }).filter(Boolean);
+          var subtopics = splitSubtopics(curr.description);
 
           var sessionBody = h("div", {style:"padding:1.4rem;display:grid;gap:1.2rem"},
             h("div", null,
@@ -1017,12 +1075,12 @@ async function workshopView(wid, subview, sessionParam){
             h("div", {class:"panel", style:"padding:1.1rem;background:var(--bg)"},
               h("div", {style:"display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.4rem;margin-bottom:.4rem"},
                 h("h4", null, "Recording & Replay"),
-                curr.recording_url ? h("span", {class:"chip done"}, "Available") : h("span", {class:"chip active"}, "COMING SOON")
+                safeUrl(curr.recording_url) ? h("span", {class:"chip done"}, "Available") : h("span", {class:"chip active"}, "COMING SOON")
               ),
-              curr.recording_url
+              safeUrl(curr.recording_url)
                 ? h("div", null,
                     h("p", {style:"font-size:.88rem;color:var(--muted);margin-bottom:.8rem"}, "Unlisted session video is ready for enrolled students:"),
-                    h("a", {class:"btn", href:curr.recording_url, target:"_blank", rel:"noopener"}, "Watch Recording ↗")
+                    h("a", {class:"btn", href:safeUrl(curr.recording_url), target:"_blank", rel:"noopener noreferrer"}, "Watch Recording ↗")
                   )
                 : h("p", {style:"font-size:.88rem;color:var(--muted)"}, "Video recordings are coming soon — replay link will be posted right here after the live class wraps up.")
             ),
@@ -1045,8 +1103,9 @@ async function workshopView(wid, subview, sessionParam){
             ) : null,
 
             h("div", {style:"display:flex;gap:.8rem;flex-wrap:wrap;padding-top:.5rem;border-top:1px dashed var(--line)"},
-              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/notes/" + sNum; }}, "📝 Study Notes (Coming Soon) →"),
-              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/doubts/" + sNum; }}, "❓ Doubts & Q&A (Coming Soon) →")
+              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/notes/" + sNum; }}, "📝 Study Notes →"),
+              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/doubts/" + sNum; }}, "❓ Doubts & Q&A →"),
+              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/challenge"; }}, "🏆 Challenge →")
             )
           );
 
@@ -1074,7 +1133,7 @@ async function workshopView(wid, subview, sessionParam){
       }
 
       // ──────────────────────────────────────────
-      // VIEW 3: STUDY NOTES & SCRATCHPAD (COMING SOON)
+      // VIEW 3: STUDY NOTES & SCRATCHPAD
       // ──────────────────────────────────────────
       else if (subview === "notes") {
         if (!curr) {
@@ -1083,6 +1142,8 @@ async function workshopView(wid, subview, sessionParam){
           var storageKey = "start_here_notes_" + uid + "_" + curr.id;
           var savedNotes = localStorage.getItem(storageKey) || "";
           var noteStatus = h("span", {class:"mono", style:"color:var(--green);font-size:.75rem"}, "✓ Ready");
+          var officialNotes = (curr.study_notes || "").trim();
+          var officialUrl = safeUrl(curr.notes_url);
 
           var notesArea = h("textarea", {
             class:"notes-pad",
@@ -1103,10 +1164,27 @@ async function workshopView(wid, subview, sessionParam){
             URL.revokeObjectURL(a.href);
           }
 
-          var subtopicsList = (cleanSessionDesc(curr.description) || "Core concepts and exercises").split(/[·,\n]/).map(function(item){
-            var clean = item.trim();
-            return clean ? h("li", null, clean) : null;
-          }).filter(Boolean);
+          var subtopicsList = splitSubtopics(curr.description || "Core concepts and exercises").map(function(item){
+            return h("li", null, item);
+          });
+
+          var officialPanel = h("div", {class:"panel", style:"padding:1.1rem;background:var(--bg)"},
+            h("div", {style:"display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.6rem"},
+              h("h4", null, "Official Session Notes & Handouts"),
+              (officialNotes || officialUrl)
+                ? h("span", {class:"chip done"}, "Available")
+                : h("span", {class:"chip locked"}, "Not posted yet")
+            ),
+            officialNotes
+              ? h("div", {style:"white-space:pre-wrap;line-height:1.65;font-size:.92rem;color:var(--ink);margin-bottom:" + (officialUrl ? ".9rem" : "0")}, officialNotes)
+              : h("p", {style:"color:var(--muted);font-size:.88rem"}, "Your instructor hasn't posted official notes for Session " + pad2(sNum) + " yet. Use your personal scratchpad below anytime."),
+            officialUrl
+              ? h("p", {style:"margin-top:.5rem"}, h("a", {class:"btn sm success", href:officialUrl, target:"_blank", rel:"noopener noreferrer"}, "Open Slides / Handout ↗"))
+              : null,
+            isAdmin()
+              ? h("p", {style:"margin-top:.8rem"}, h("a", {class:"link", href:"admin.html", style:"color:var(--pink)"}, "Manage Notes in Admin Dashboard ↗"))
+              : null
+          );
 
           var notesBody = h("div", {style:"padding:1.4rem;display:grid;gap:1.2rem"},
             h("div", {style:"display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:.6rem"},
@@ -1115,17 +1193,12 @@ async function workshopView(wid, subview, sessionParam){
                 h("h3", {style:"margin:.3rem 0 .4rem"}, curr.title + " · Study Notes"),
                 h("p", {style:"color:var(--muted);font-size:.88rem"}, "Official cheatsheets, slides, and your private scratchpad.")
               ),
-              h("span", {class:"chip active", style:"font-size:.8rem;padding:.3rem .7rem"}, "⏳ COMING SOON")
+              h("span", {class:"chip " + ((officialNotes || officialUrl) ? "done" : "active"), style:"font-size:.8rem;padding:.3rem .7rem"}, (officialNotes || officialUrl) ? "UPDATED" : "READY")
             ),
-            h("div", {class:"notice", style:"background:var(--panel);border-color:var(--yellow)"},
-              h("b", null, "Official Session Notes & Handouts: Coming Soon"),
-              h("p", {style:"color:var(--muted);font-size:.85rem;margin-top:.3rem"},
-                "Official instructor notes, curated cheatsheets, and starter templates will be provided here once Session " + pad2(sNum) + " begins. You can still use the local scratchpad below for your own personal notes."
-              )
-            ),
+            officialPanel,
             h("div", {class:"panel", style:"padding:1.1rem;background:var(--bg)"},
               h("div", {style:"display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem"},
-                h("h4", null, "Syllabus Preview & Key Topics"),
+                h("h4", null, "Syllabus & Key Topics"),
                 h("span", {class:"mono", style:"font-size:.75rem"}, "Session " + pad2(sNum))
               ),
               h("ul", {style:"margin:0;padding-left:1.2rem;line-height:1.7;font-size:.9rem"}, subtopicsList)
@@ -1156,22 +1229,107 @@ async function workshopView(wid, subview, sessionParam){
       }
 
       // ──────────────────────────────────────────
-      // VIEW 4: DOUBTS & QUESTIONS (COMING SOON)
+      // VIEW 4: DOUBTS & MENTOR Q&A
       // ──────────────────────────────────────────
       else if (subview === "doubts") {
         if (!curr) {
           subpageContent = h("div", {class:"panel"}, h("p", null, "No session selected."));
         } else {
-          var doubtsBody = h("div", {style:"padding:1.8rem;text-align:center;display:grid;gap:1rem;justify-items:center"},
-            h("span", {style:"font-size:3rem"}, "❓"),
-            h("span", {class:"chip active", style:"font-size:.85rem;padding:.35rem .8rem"}, "COMING SOON"),
-            h("h3", {style:"font-size:1.5rem"}, "Doubt Resolution Center"),
-            h("p", {style:"color:var(--muted);max-width:520px;font-size:.95rem;line-height:1.6"},
-              "Live doubt submission and mentor Q&A will activate once Session " + pad2(sNum) + " (" + curr.title + ") kicks off! Keep your questions and bug screenshots handy to submit directly during and after class."
+          var sessionDoubts = (doubts || []).filter(function(d){ return d.session_id === curr.id; });
+          var dMsg = msgBox();
+          var dForm = h("form", {class:"panel", style:"padding:1.1rem;background:var(--bg)"},
+            h("h4", {style:"margin-bottom:.75rem"}, "Ask a Doubt for Session " + pad2(sNum)),
+            fld("dq-q", "Your question", {required:true, maxlength:"500", placeholder:"e.g. Why did git push fail with permission denied?"}),
+            h("div", {class:"fld"},
+              h("label", {for:"dq-d"}, "Details / Error message (optional)"),
+              h("textarea", {id:"dq-d", maxlength:"4000", placeholder:"Paste what you tried or the exact error you saw..."})
             ),
-            h("div", {style:"display:flex;gap:.8rem;justify-content:center;flex-wrap:wrap;margin-top:.8rem"},
-              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/session/" + sNum; }}, "← Back to Session Details"),
-              h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/tree"; }}, "View Full Roadmap →")
+            fld("dq-img", "Screenshot / Reference link (optional)", {type:"url", maxlength:"2048", placeholder:"https://..."}),
+            h("div", {class:"row"},
+              h("button", {class:"btn sm", type:"submit"}, "Submit Doubt ▶"),
+              h("button", {class:"btn sm line", type:"button", onclick:async function(){ await refreshDoubts(); renderWorkspace(); say("Refreshed Q&A."); }}, "↻ Refresh")
+            ),
+            dMsg
+          );
+
+          dForm.addEventListener("submit", async function(ev){
+            ev.preventDefault();
+            var q = $("dq-q").value.trim();
+            var det = $("dq-d").value.trim();
+            var rawImg = $("dq-img").value.trim();
+            if (!q) return setMsg(dMsg, "Please enter your question.", true);
+            if (rawImg && !safeUrl(rawImg)) return setMsg(dMsg, "Screenshot link must start with https:// or http://", true);
+
+            setMsg(dMsg, "Submitting doubt...");
+            var ins = await sb.from("doubts").insert({
+              workshop_id: wid,
+              session_id: curr.id,
+              user_id: uid,
+              question: q,
+              details: det || null,
+              screenshot_url: rawImg ? safeUrl(rawImg) : null
+            });
+
+            if (ins.error) {
+              var errText = (ins.error.code === "PGRST205" || String(ins.error.message || "").indexOf("doubts") !== -1)
+                ? "Please run supabase-ready/enable_all_features.sql in Supabase SQL Editor to activate Doubts."
+                : ins.error.message;
+              return setMsg(dMsg, errText, true);
+            }
+
+            await refreshDoubts();
+            renderWorkspace();
+            say("Doubt submitted! Mentors will reply soon.");
+          });
+
+          var listEl = h("div", null,
+            sessionDoubts.length ? sessionDoubts.map(function(d){
+              var sUrl = safeUrl(d.screenshot_url);
+              var chipCls = d.status === "answered" ? "done" : d.status === "closed" ? "locked" : "active";
+              return h("div", {class:"doubt-item"},
+                h("div", {style:"display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem"},
+                  h("span", {class:"mono"}, (d.student_name || "Student") + " · " + fmt(d.created_at)),
+                  h("span", {class:"chip " + chipCls}, String(d.status || "open").toUpperCase())
+                ),
+                h("b", {style:"font-size:1rem"}, d.question),
+                d.details ? h("p", {style:"white-space:pre-wrap;color:var(--muted);font-size:.9rem"}, d.details) : null,
+                sUrl ? h("p", null, h("a", {class:"link", href:sUrl, target:"_blank", rel:"noopener noreferrer"}, "View Attachment ↗")) : null,
+                d.answer ? h("div", {style:"margin-top:.5rem;padding:.75rem;border-left:4px solid var(--green);background:var(--panel);border-radius:6px"},
+                  h("span", {class:"mono", style:"color:var(--green);font-weight:700;display:block;margin-bottom:.25rem"}, "MENTOR ANSWER"),
+                  h("p", {style:"white-space:pre-wrap;font-size:.9rem"}, d.answer)
+                ) : null,
+                isAdmin() ? h("div", {class:"row", style:"margin-top:.5rem;padding-top:.5rem;border-top:1px dashed var(--line)"},
+                  h("a", {class:"btn sm line", href:"admin.html"}, "Manage in Admin ↗"),
+                  h("button", {class:"btn sm danger", type:"button", onclick:async function(){
+                    if (!confirm("Delete this doubt?")) return;
+                    var del = await sb.from("doubts").delete().eq("id", d.id);
+                    if (del.error) return say(del.error.message);
+                    await refreshDoubts();
+                    renderWorkspace();
+                    say("Doubt deleted.");
+                  }}, "Delete")
+                ) : null
+              );
+            }) : h("p", {style:"color:var(--muted);font-size:.9rem;margin-top:.5rem"}, "No doubts asked for Session " + pad2(sNum) + " yet. Be the first to ask!")
+          );
+
+          var doubtsBody = h("div", {style:"padding:1.4rem;display:grid;gap:1.2rem"},
+            h("div", {style:"display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:.6rem"},
+              h("div", null,
+                h("span", {class:"mono"}, "SESSION " + pad2(sNum) + " Q&A"),
+                h("h3", {style:"margin:.3rem 0 .2rem"}, "Doubt Resolution Center"),
+                h("p", {style:"color:var(--muted);font-size:.88rem"}, "Ask questions from class or share blockers for mentor help.")
+              ),
+              h("span", {class:"chip done", style:"font-size:.8rem;padding:.3rem .7rem"}, sessionDoubts.length + " DOUBTS")
+            ),
+            cached.doubtsTableMissing ? h("div", {class:"notice"},
+              h("b", null, "Setup step needed: "),
+              "Run supabase-ready/enable_all_features.sql in Supabase SQL Editor to create the doubts table."
+            ) : null,
+            dForm,
+            h("div", null,
+              h("h4", {style:"margin-bottom:.4rem"}, "Session Q&A Thread"),
+              listEl
             )
           );
 
@@ -1189,25 +1347,26 @@ async function workshopView(wid, subview, sessionParam){
       }
 
       // ──────────────────────────────────────────
-      // VIEW 5: LIVE BROADCAST ROOM (COMING SOON)
+      // VIEW 5: LIVE BROADCAST ROOM
       // ──────────────────────────────────────────
       else if (subview === "live") {
+        var safeLive = safeUrl(live);
         var liveBody = h("div", {style:"padding:1.8rem;text-align:center;display:grid;gap:1rem;justify-items:center"},
-          h("span", {style:"font-size:3rem"}, live ? "📡" : "📺"),
+          h("span", {style:"font-size:3rem"}, safeLive ? "📡" : "📺"),
           h("div", {style:"display:flex;align-items:center;gap:.6rem"},
-            live ? h("span", {class:"pulse-dot"}) : null,
-            h("span", {class:"chip " + (live ? "done" : "active"), style:"font-size:.85rem;padding:.35rem .8rem"},
-              live ? "BROADCAST ACTIVE" : "COMING SOON"
+            safeLive ? h("span", {class:"pulse-dot"}) : null,
+            h("span", {class:"chip " + (safeLive ? "done" : "locked"), style:"font-size:.85rem;padding:.35rem .8rem"},
+              safeLive ? "BROADCAST ACTIVE" : "WAITING FOR HOST"
             )
           ),
-          h("h3", {style:"font-size:1.5rem"}, live ? "Live Workshop Stream" : "Live Broadcast Room"),
+          h("h3", {style:"font-size:1.5rem"}, safeLive ? "Live Workshop Stream" : "Live Broadcast Room"),
           h("p", {style:"color:var(--muted);max-width:540px;font-size:.95rem;line-height:1.6"},
-            live
+            safeLive
               ? "A live workshop session is currently broadcasting! Join using the meeting link below with your registered student name."
-              : "Live sessions have not started yet. The meeting link (Google Meet / Zoom) will appear here 10 minutes prior to scheduled session time."
+              : "No live link is posted right now. The meeting link (Google Meet / Zoom) will appear here before the session starts."
           ),
-          live ? h("div", {style:"margin-top:.6rem"},
-            h("a", {class:"btn success", href:live, target:"_blank", rel:"noopener", style:"font-size:1.05rem;padding:.85rem 1.4rem"}, "Join Live Stream ▶")
+          safeLive ? h("div", {style:"margin-top:.6rem"},
+            h("a", {class:"btn success", href:safeLive, target:"_blank", rel:"noopener noreferrer", style:"font-size:1.05rem;padding:.85rem 1.4rem"}, "Join Live Stream ▶")
           ) : null,
           h("div", {class:"panel", style:"padding:1.1rem;background:var(--bg);margin-top:.8rem;max-width:540px;text-align:left"},
             h("h4", {style:"margin-bottom:.4rem"}, "Live Class Guidelines"),
@@ -1227,23 +1386,28 @@ async function workshopView(wid, subview, sessionParam){
       }
 
       // ──────────────────────────────────────────
-      // VIEW 6: CHALLENGES & COMPETITIONS (COMING SOON)
+      // VIEW 6: CHALLENGES & COMPETITIONS
       // ──────────────────────────────────────────
       else if (subview === "challenge") {
+        var compCards = comps.map(function(c){
+          return compPanel(c, submissionsMap[c.id]);
+        });
         subpageContent = h("div", {class:"stack"},
-          winCard("challenges.exe · Hackathons & Projects", false, [
-            h("div", {style:"padding:1.8rem;text-align:center;display:grid;gap:1rem;justify-items:center"},
-              h("span", {style:"font-size:3rem"}, "🏆"),
-              h("span", {class:"chip active", style:"font-size:.85rem;padding:.35rem .8rem"}, "COMING SOON"),
-              h("h3", {style:"font-size:1.5rem"}, "Workshop Projects & Challenges"),
-              h("p", {style:"color:var(--muted);max-width:540px;font-size:.95rem;line-height:1.6"},
-                "Project submission portals and hackathon challenges are coming soon! Project prompts will be announced during Level 01 sessions."
-              ),
-              h("div", {style:"margin-top:.8rem"},
-                h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/tree"; }}, "← Back to Roadmap")
-              )
-            )
-          ])
+          comps.length
+            ? compCards
+            : winCard("challenges.exe · Hackathons & Projects", false, [
+                h("div", {style:"padding:1.8rem;text-align:center;display:grid;gap:1rem;justify-items:center"},
+                  h("span", {style:"font-size:3rem"}, "🏆"),
+                  h("span", {class:"chip locked", style:"font-size:.85rem;padding:.35rem .8rem"}, "NO CHALLENGES YET"),
+                  h("h3", {style:"font-size:1.5rem"}, "Workshop Projects & Challenges"),
+                  h("p", {style:"color:var(--muted);max-width:540px;font-size:.95rem;line-height:1.6"},
+                    "No challenges have been posted for this level yet. Once an organiser publishes a challenge, the submission form will appear right here."
+                  ),
+                  isAdmin()
+                    ? h("a", {class:"btn sm", href:"admin.html"}, "Create Challenge in Admin ↗")
+                    : h("button", {class:"btn sm line", onclick:function(){ location.hash = "workshop-" + wid + "/tree"; }}, "← Back to Roadmap")
+                )
+              ])
         );
       }
 
@@ -1299,8 +1463,9 @@ function accountView(){
 
   var f2 = h("form", {class:"panel"},
     h("h3", {style:"margin-bottom:1rem"}, "Change password"),
-    fld("ac-p", "New password", {type:"password", required:true, minlength:"8"}),
-    fld("ac-p2", "Repeat new password", {type:"password", required:true, minlength:"8"}),
+    !S.needPw ? fld("ac-cur", "Current password", {type:"password", required:true, autocomplete:"current-password"}) : null,
+    fld("ac-p", "New password", {type:"password", required:true, minlength:"8", autocomplete:"new-password"}),
+    fld("ac-p2", "Repeat new password", {type:"password", required:true, minlength:"8", autocomplete:"new-password"}),
     h("button", {class:"btn", type:"submit"}, "Update password"), msg2
   );
 
@@ -1309,11 +1474,18 @@ function accountView(){
     var p1 = $("ac-p").value, p2 = $("ac-p2").value;
     if (p1 !== p2) return setMsg(msg2, "Passwords do not match.", true);
     setMsg(msg2, "Updating password...");
+    if (!S.needPw) {
+      var curEl = $("ac-cur");
+      var curPw = curEl ? curEl.value : "";
+      var reauth = await sb.auth.signInWithPassword({ email: S.user.email, password: curPw });
+      if (reauth.error) return setMsg(msg2, "Current password is incorrect.", true);
+    }
     var res = await sb.auth.updateUser({ password: p1 });
     if (res.error) {
       setMsg(msg2, res.error.message, true);
     } else {
       S.needPw = false;
+      if ($("ac-cur")) $("ac-cur").value = "";
       $("ac-p").value = "";
       $("ac-p2").value = "";
       setMsg(msg2, "Password updated ✓", false);
@@ -1377,57 +1549,26 @@ addEventListener("hashchange", route);
 
 // Initialize on page load
 (async function init(){
-  // 1. Check for error in hash
+  // 1. Check for auth error in hash or query (and strip sensitive parameters cleanly)
   if (location.hash && location.hash.includes("error_description")) {
     var raw = location.hash.slice(1);
     var pStart = raw.indexOf("error_description=");
     var pms = new URLSearchParams(raw.substring(pStart));
     var desc = pms.get("error_description");
     if (desc) {
-      say(decodeURIComponent(desc.replace(/\+/g, " ")), 5000);
-      history.replaceState(null, "", location.pathname);
+      say(safeDecode(desc), 5000);
     }
+    history.replaceState(null, "", location.pathname);
   }
 
-  // 2. Check for recovery / access_token in hash (handles double hash like #account#access_token=)
-  if (location.hash && location.hash.includes("access_token=") && sb) {
-    var rawH = location.hash;
-    var atPos = rawH.indexOf("access_token=");
-    var tokenPart = rawH.substring(atPos);
-    var tokenParams = new URLSearchParams(tokenPart);
-    var at = tokenParams.get("access_token");
-    var rt = tokenParams.get("refresh_token") || at;
-    var type = tokenParams.get("type");
-    if (at) {
-      try {
-        var setRes = await sb.auth.setSession({ access_token: at, refresh_token: rt });
-        if (setRes.data && setRes.data.session) {
-          S.user = setRes.data.session.user;
-          if (type === "recovery") {
-            S.needPw = true;
-            await refreshAuth();
-            hud();
-            history.replaceState(null, "", location.pathname + "#account");
-            accountView();
-            say("Recovery link verified! Please enter your new password below.", 5000);
-            return;
-          } else {
-            // Google OAuth sign-in or normal login: redirect directly to workshops level map!
-            await refreshAuth();
-            hud();
-            history.replaceState(null, "", location.pathname + "#workshops");
-            workshopsView();
-            say("Signed in successfully!");
-            return;
-          }
-        }
-      } catch(err) {
-        console.warn("Session hash parse notice:", err);
-      }
-    }
+  // 2. Reject/strip legacy implicit URL-fragment tokens to prevent Login CSRF & history leakage.
+  //    Supabase Auth is configured with flowType: "pkce" and handles ?code= exchanges automatically.
+  if (location.hash && (location.hash.includes("access_token=") || location.hash.includes("refresh_token="))) {
+    history.replaceState(null, "", location.pathname);
+    say("Please use a fresh sign-in or password reset link.", 5000);
   }
 
-  // 3. Listen to auth changes (e.g. password recovery or OAuth sign-in)
+  // 3. Listen to auth changes (e.g. password recovery or OAuth PKCE sign-in)
   if (sb) {
     sb.auth.onAuthStateChange(async function(event, session){
       if (event === "PASSWORD_RECOVERY") {
@@ -1435,6 +1576,9 @@ addEventListener("hashchange", route);
         if (session && session.user) S.user = session.user;
         await refreshAuth();
         hud();
+        if (location.search.includes("code=")) {
+          history.replaceState(null, "", location.pathname + "#account");
+        }
         go("account");
         say("Recovery link verified. Please enter your new password below.", 5000);
       } else if (event === "SIGNED_IN") {
@@ -1442,12 +1586,19 @@ addEventListener("hashchange", route);
           S.user = session.user;
           await refreshAuth();
           hud();
+          if (location.search.includes("code=")) {
+            history.replaceState(null, "", location.pathname + "#workshops");
+            go("workshops");
+          }
         }
       }
     });
   }
 
   await refreshAuth();
+  if (location.search && location.search.includes("code=")) {
+    history.replaceState(null, "", location.pathname + (location.hash || ""));
+  }
   hud();
   route();
 })();

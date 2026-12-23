@@ -220,7 +220,7 @@ footer a{margin-left:1rem;text-decoration:none}footer a:hover{text-decoration:un
 <footer><div class="wrap"><span>&copy; start.here &middot; a student-led learning community</span></div></footer>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="config.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js" integrity="sha384-TcHRA3zBbn+Lexh5n+Oil4guNPOS3rjNDpGRAN46u/s/mB2IZ50ceC6TYDU2yvgK" crossorigin="anonymous"></script>
 <script>
 (function(){
 "use strict";
@@ -251,16 +251,55 @@ if (!C.SUPABASE_URL || !C.SUPABASE_KEY || !window.supabase) {
     lock:{p:{x:"#8A8A92",k:"#14141A"},r:["..xxxx..",".x....x.",".x....x.","xxxxxxxx","xxxkkxxx","xxxkkxxx","xxxxxxxx","xxxxxxxx"]}
   };
 function sprites(root){
+  var NS = "http://www.w3.org/2000/svg";
   root.querySelectorAll("svg[data-sprite]").forEach(function(el){
     var d = SP[el.dataset.sprite]; if (!d || el.firstChild) return;
-    var s = +el.dataset.s || 4, w = d.r[0].length, ht = d.r.length, out = "";
-    d.r.forEach(function(row, y){ for (var x = 0; x < row.length; x++){ var c = row[x]; if (c !== ".") out += "<rect x=\"" + x + "\" y=\"" + y + "\" width=\"1.02\" height=\"1.02\" fill=\"" + d.p[c] + "\"/>"; } });
-    el.setAttribute("viewBox", "0 0 " + w + " " + ht); el.setAttribute("width", w * s); el.setAttribute("height", ht * s); el.innerHTML = out;
+    var s = +el.dataset.s || 4, w = d.r[0].length, ht = d.r.length;
+    el.setAttribute("viewBox", "0 0 " + w + " " + ht);
+    el.setAttribute("width", w * s);
+    el.setAttribute("height", ht * s);
+    el.replaceChildren();
+    d.r.forEach(function(row, y){
+      for (var x = 0; x < row.length; x++){
+        var c = row[x];
+        if (c !== ".") {
+          var rect = document.createElementNS(NS, "rect");
+          rect.setAttribute("x", String(x));
+          rect.setAttribute("y", String(y));
+          rect.setAttribute("width", "1.02");
+          rect.setAttribute("height", "1.02");
+          rect.setAttribute("fill", d.p[c]);
+          el.appendChild(rect);
+        }
+      }
+    });
   });
 }
-function svgIcon(name, s){ var d = document.createElement("span"); d.innerHTML = "<svg class=\"sp\" data-sprite=\"" + name + "\" data-s=\"" + s + "\" aria-hidden=\"true\"></svg>"; return d; }
+function svgIcon(name, s){
+  var NS = "http://www.w3.org/2000/svg";
+  var d = document.createElement("span");
+  var svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("class", "sp");
+  svg.setAttribute("data-sprite", String(name));
+  svg.setAttribute("data-s", String(s));
+  svg.setAttribute("aria-hidden", "true");
+  d.appendChild(svg);
+  return d;
+}
 
-var sb = window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_KEY);
+function safeUrl(raw){
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    var u = new URL(raw.trim());
+    return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+var sb = window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_KEY, {
+  auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true, autoRefreshToken: true }
+});
 var S = {user:null, profile:null, open:{}, ch:null, needPw:false};
 var toastEl = $("toast"), tt;
 function say(m){ toastEl.textContent = m; toastEl.classList.add("show"); clearTimeout(tt); tt = setTimeout(function(){ toastEl.classList.remove("show"); }, 3200); }
@@ -428,9 +467,13 @@ function compPanel(c, mine){
   });
   form.append(h("button", {class:"btn", type:"submit"}, (mine ? "Update" : "Submit") + " \u25B6"), msg);
   form.addEventListener("submit", async function(ev){
-    ev.preventDefault(); var a = {}; form.querySelectorAll("[data-key]").forEach(function(el){ a[el.dataset.key] = el.value.trim(); });
+    ev.preventDefault();
+    var allowedKeys = Object.create(null);
+    (c.fields || []).forEach(function(f){ if (f && f.key) allowedKeys[f.key] = true; });
+    var a = Object.create(null);
+    form.querySelectorAll("[data-key]").forEach(function(el){ if (allowedKeys[el.dataset.key]) a[el.dataset.key] = el.value.trim(); });
     setMsg(msg, "Saving...");
-    var r = await sb.from("submissions").upsert({competition_id:c.id, user_id:S.user.id, answers:a, updated_at:new Date().toISOString()}, {onConflict:"competition_id,user_id"});
+    var r = await sb.from("submissions").upsert({competition_id:c.id, user_id:S.user.id, answers:a}, {onConflict:"competition_id,user_id"});
     if (r.error) return setMsg(msg, r.error.message, true);
     log("submit", c.workshop_id); setMsg(msg, "Submitted. You can edit it until the competition closes.");
   });
@@ -465,11 +508,12 @@ async function workshopView(id){
       if (r.error) { cb.checked = !cb.checked; return say(r.error.message); }
       if (cb.checked) doneSet[s.id] = true; else delete doneSet[s.id]; paint();
     });
-    var rec = s.recording_url ? h("a", {class:"link", href:s.recording_url, target:"_blank", rel:"noopener", onclick:function(){ log("watch_recording", w.id); }}, "Recording") : h("span", {class:"mono"}, "Recording soon");
+    var recUrl = safeUrl(s.recording_url);
+    var rec = recUrl ? h("a", {class:"link", href:recUrl, target:"_blank", rel:"noopener noreferrer", onclick:function(){ log("watch_recording", w.id); }}, "Recording") : h("span", {class:"mono"}, "Recording soon");
     list.append(h("li", null, cb, h("label", {for:"s" + i}, h("b", null, (i + 1) + ". " + s.title), h("br"), h("span", {class:"mono"}, fmt(s.starts_at) + (s.description ? " \u00B7 " + s.description : ""))), rec));
   });
-  var live = res[1].data && res[1].data.live_url;
-  var liveBtn = live ? h("a", {class:"btn", href:live, target:"_blank", rel:"noopener", onclick:function(){ log("join_live", w.id); }}, "Join live \u25B6") : null;
+  var live = safeUrl(res[1].data && res[1].data.live_url);
+  var liveBtn = live ? h("a", {class:"btn", href:live, target:"_blank", rel:"noopener noreferrer", onclick:function(){ log("join_live", w.id); }}, "Join live \u25B6") : null;
   var stack = h("div", {class:"stack"},
     h("section", {class:"panel"}, h("h3", null, "Dates"), h("p", null, w.dates_text || "Dates will be announced in class and posted here.")),
     h("section", {class:"panel"}, h("h3", null, "Live link"), h("p", null, live ? "The session is on. Join with the button below." : "The live link will appear here before the session."), liveBtn ? h("p", {style:"margin-top:1rem"}, liveBtn) : null),
@@ -491,14 +535,21 @@ async function accountView(){
     if (r.error) return setMsg(msg1, r.error.message, true);
     await refresh(); hud(); setMsg(msg1, "Saved.");
   });
-  var f2 = h("form", {class:"panel"}, h("h3", {style:"margin-bottom:1rem"}, "Change password"), fld("ac-p", "New password", {type:"password", required:true, minlength:"8", autocomplete:"new-password"}), fld("ac-p2", "Repeat new password", {type:"password", required:true, minlength:"8", autocomplete:"new-password"}),
+  var f2 = h("form", {class:"panel"}, h("h3", {style:"margin-bottom:1rem"}, "Change password"),
+    !S.needPw ? fld("ac-cur", "Current password", {type:"password", required:true, autocomplete:"current-password"}) : null,
+    fld("ac-p", "New password", {type:"password", required:true, minlength:"8", autocomplete:"new-password"}),
+    fld("ac-p2", "Repeat new password", {type:"password", required:true, minlength:"8", autocomplete:"new-password"}),
     h("button", {class:"btn", type:"submit"}, "Update password"), msg2);
   f2.addEventListener("submit", async function(ev){
     ev.preventDefault();
     if ($("ac-p").value !== $("ac-p2").value) return setMsg(msg2, "The two passwords do not match.", true);
+    if (!S.needPw) {
+      var reauth = await sb.auth.signInWithPassword({ email: S.user.email, password: $("ac-cur").value });
+      if (reauth.error) return setMsg(msg2, "Current password is incorrect.", true);
+    }
     var r = await sb.auth.updateUser({password:$("ac-p").value});
     if (r.error) return setMsg(msg2, r.error.message, true);
-    S.needPw = false; $("ac-p").value = ""; $("ac-p2").value = ""; setMsg(msg2, "Password updated.");
+    S.needPw = false; if ($("ac-cur")) $("ac-cur").value = ""; $("ac-p").value = ""; $("ac-p2").value = ""; setMsg(msg2, "Password updated.");
   });
   app.replaceChildren(h("div", {class:"vwrap"}, h("a", {class:"back", href:"#workshops"}, "\u2190 Workshops"), h("br"), h("span", {class:"note"}, "your player"), h("h2", {style:"margin:1rem 0 1.4rem"}, "Account"),
     S.needPw ? h("div", {class:"notice"}, "You\u2019re signed in with a code. Set a new password below so you can sign in normally next time.") : null,
@@ -522,17 +573,15 @@ async function route(){
   sprites(app);
 }
 (async function(){
-  /* Handle email confirmation redirect — Supabase puts tokens in the URL hash */
-  if (location.hash && (location.hash.indexOf("access_token") > -1 || location.hash.indexOf("type=signup") > -1 || location.hash.indexOf("type=recovery") > -1)) {
-    try {
-      var params = new URLSearchParams(location.hash.slice(1));
-      if (params.get("access_token")) {
-        var r = await sb.auth.setSession({access_token: params.get("access_token"), refresh_token: params.get("refresh_token") || ""});
-        if (!r.error) { location.hash = ""; await afterLogin(); return; }
-      }
-    } catch(e) {}
+  /* Strip legacy implicit URL-fragment tokens; Supabase PKCE handles ?code= callbacks automatically */
+  if (location.hash && (location.hash.indexOf("access_token") > -1 || location.hash.indexOf("refresh_token") > -1)) {
+    history.replaceState(null, "", location.pathname);
+    say("Please use a fresh sign-in or confirmation link.");
   }
   try { await refresh(); track(); if (S.user) log("visit"); } catch (e) {}
+  if (location.search && location.search.indexOf("code=") > -1) {
+    history.replaceState(null, "", location.pathname + (location.hash || ""));
+  }
   sb.auth.onAuthStateChange(function(ev){ if (ev === "SIGNED_OUT") setTimeout(function(){ S.user = null; S.profile = null; hud(); }, 0); });
   addEventListener("hashchange", route); route();
 })();

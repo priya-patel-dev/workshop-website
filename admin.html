@@ -127,7 +127,7 @@ header{background:var(--panel);border-bottom:2px solid var(--ink);position:stick
       <button class="logo" onclick="showTab('overview')">⚙ start.here admin</button>
       <div class="hud-right">
         <span class="mono" id="admin-email-display"></span>
-        <a class="btn sm line" href="/" target="_blank">Student Site ↗</a>
+        <a class="btn sm line" href="/" target="_blank" rel="noopener noreferrer">Student Site ↗</a>
         <button class="btn sm danger" id="btn-admin-signout" onclick="adminLogout()">Sign out</button>
       </div>
     </div>
@@ -142,14 +142,16 @@ header{background:var(--panel);border-bottom:2px solid var(--ink);position:stick
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script src="config.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0/dist/umd/supabase.js" integrity="sha384-TcHRA3zBbn+Lexh5n+Oil4guNPOS3rjNDpGRAN46u/s/mB2IZ50ceC6TYDU2yvgK" crossorigin="anonymous"></script>
 <script>
 (function(){
 "use strict";
 
 var C = window.APP_CONFIG || {};
 var sb = (window.supabase && C.SUPABASE_URL && C.SUPABASE_KEY)
-  ? window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_KEY)
+  ? window.supabase.createClient(C.SUPABASE_URL, C.SUPABASE_KEY, {
+      auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true, autoRefreshToken: true }
+    })
   : null;
 
 var adminUser = null;
@@ -160,6 +162,9 @@ var DB = {
   sessions: {},
   live_links: {},
   competitions: {},
+  submissions: [],
+  doubts: [],
+  doubtsMissing: false,
   students: [],
   enrollments: [],
   events: []
@@ -179,6 +184,22 @@ function pad2(n){ return (n < 10 ? "0" : "") + n; }
 function fmt(t){ return t ? new Date(t).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) : "TBA"; }
 function fmtDate(t){ return t ? new Date(t).toLocaleDateString([], {dateStyle:"medium"}) : "—"; }
 function wName(id){ var w = DB.workshops.find(function(x){ return x.id === id; }); return w ? w.title : id; }
+function safeUrl(raw){
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    var u = new URL(raw.trim());
+    return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "";
+  } catch (e) {
+    return "";
+  }
+}
+function safeWaUrl(phone){
+  if (!phone) return "";
+  var digits = String(phone).replace(/\D/g, "");
+  if (digits.length < 8 || digits.length > 15) return "";
+  var normalized = digits.length === 10 ? "91" + digits : digits;
+  return "https://wa.me/" + normalized;
+}
 
 function h(tag, props){
   var e = document.createElement(tag), k, kids = Array.prototype.slice.call(arguments, 2);
@@ -241,8 +262,13 @@ async function loadDbData(){
       sb.from("competitions").select("*").order("created_at"),
       sb.from("profiles").select("*").order("created_at", { ascending: false }),
       sb.from("enrollments").select("*"),
-      sb.from("events").select("*").order("created_at", { ascending: false }).limit(50)
+      sb.from("events").select("*").order("created_at", { ascending: false }).limit(50),
+      sb.from("submissions").select("*").order("updated_at", { ascending: false })
     ]);
+
+    for (var ri = 0; ri < res.length; ri++) {
+      if (res[ri].error) throw res[ri].error;
+    }
 
     DB.workshops = res[0].data || [];
     
@@ -265,6 +291,22 @@ async function loadDbData(){
       if(!DB.competitions[c.workshop_id]) DB.competitions[c.workshop_id] = [];
       DB.competitions[c.workshop_id].push(c);
     });
+
+    DB.submissions = res[7].data || [];
+
+    // Fetch doubts gracefully so admin works before enable_all_features.sql is run
+    DB.doubts = [];
+    DB.doubtsMissing = false;
+    try {
+      var dRes = await sb.from("doubts").select("*").order("created_at", { ascending: false });
+      if (!dRes.error && dRes.data) {
+        DB.doubts = dRes.data;
+      } else if (dRes.error && (dRes.error.code === "PGRST205" || String(dRes.error.message || "").indexOf("doubts") !== -1)) {
+        DB.doubtsMissing = true;
+      }
+    } catch(de){
+      DB.doubtsMissing = true;
+    }
 
     // Enrich profiles with enrolled workshop IDs
     var enrollments = res[5].data || [];
@@ -354,6 +396,8 @@ function buildSidebar(){
     sbBtn("sessions", "📅", "Sessions"),
     sbBtn("livelinks", "🔴", "Live Links"),
     sbBtn("competitions", "🏆", "Competitions"),
+    sbBtn("submissions", "📥", "Submissions"),
+    sbBtn("doubts", "❓", "Doubts"),
     h("div", {class:"section-label"}, "Students"),
     sbBtn("students", "👥", "All Students"),
     sbBtn("registrations", "📋", "Registrations"),
@@ -377,6 +421,8 @@ async function showTab(tab){
     sessions: tabSessions,
     livelinks: tabLiveLinks,
     competitions: tabCompetitions,
+    submissions: tabSubmissions,
+    doubts: tabDoubts,
     students: tabStudents,
     registrations: tabRegistrations,
     analytics: tabAnalytics,
@@ -402,6 +448,8 @@ function tabOverview(main){
   var totalEnrollments = DB.enrollments.length;
   var pubWorkshops = DB.workshops.filter(function(w){ return w.published; }).length;
   var totalSessions = Object.values(DB.sessions).reduce(function(acc, s){ return acc + s.length; }, 0);
+  var totalComps = Object.values(DB.competitions).reduce(function(acc, c){ return acc + c.length; }, 0);
+  var openDoubts = DB.doubts.filter(function(d){ return d.status === "open"; }).length;
 
   main.append(
     h("span", {class:"note"}, "control room"),
@@ -411,6 +459,9 @@ function tabOverview(main){
       statCard(totalEnrollments, "📋", "Total Enrollments"),
       statCard(pubWorkshops + "/" + DB.workshops.length, "🏫", "Published Levels"),
       statCard(totalSessions, "📅", "Total Sessions"),
+      statCard(totalComps, "🏆", "Competitions"),
+      statCard(DB.submissions.length, "📥", "Submissions"),
+      statCard(openDoubts, "❓", "Open Doubts"),
       statCard(DB.events.length, "⚡", "Tracked Events")
     ),
     h("div", {style:"display:flex;justify-content:space-between;align-items:center;margin:1.4rem 0 .7rem"},
@@ -426,9 +477,10 @@ function tabOverview(main){
         h("th", null, "Enrolled Levels")
       )),
       h("tbody", null, DB.students.slice(0, 10).map(function(stu){
+        var wa = safeWaUrl(stu.phone);
         return h("tr", null,
           h("td", null, h("b", null, stu.full_name)),
-          h("td", null, stu.phone ? h("a", {href:"https://wa.me/91" + stu.phone, target:"_blank", class:"link"}, stu.phone) : h("span", {class:"mono"}, "—")),
+          h("td", null, wa ? h("a", {href:wa, target:"_blank", rel:"noopener noreferrer", class:"link"}, stu.phone) : h("span", {class:"mono"}, stu.phone || "—")),
           h("td", null, stu.year || "—"),
           h("td", null, h("span", {class:"mono"}, fmtDate(stu.joined))),
           h("td", null, stu.enrolled.length ? h("span", {class:"badge pub"}, stu.enrolled.length + " levels") : h("span", {class:"mono"}, "None"))
@@ -542,7 +594,7 @@ function tabSessions(main){
 
   function isSessionCompleted(s){
     if (!s) return false;
-    return !!(s.is_completed || (s.description && (s.description.indexOf("[COMPLETED]") !== -1 || s.description.indexOf("<!--status:completed-->") !== -1)));
+    return s.is_completed === true;
   }
 
   function cleanDesc(d){
@@ -591,16 +643,21 @@ function tabSessions(main){
               ),
               h("td", null, h("span", {class:"badge " + (isDone ? "pub" : "draft")}, isDone ? "Completed ✓" : "Upcoming")),
               h("td", null, h("span", {class:"mono"}, fmt(s.starts_at))),
-              h("td", null, s.recording_url ? h("a", {href:s.recording_url, target:"_blank", class:"link"}, "Link ↗") : h("span", {class:"mono"}, "—")),
+              h("td", null, safeUrl(s.recording_url) ? h("a", {href:safeUrl(s.recording_url), target:"_blank", rel:"noopener noreferrer", class:"link"}, "Link ↗") : h("span", {class:"mono"}, "—")),
               h("td", null, h("div", {class:"row"},
                 h("button", {
                   class: "btn sm " + (isDone ? "warn" : "success"),
                   onclick: async function(){
-                    var newDesc = isDone ? clean : (clean ? clean + "\n[COMPLETED]" : "[COMPLETED]");
                     say("Updating session status in Supabase...");
-                    var res = await sb.from("sessions").update({ description: newDesc }).eq("id", s.id);
-                    if (res.error) { say("Error: " + res.error.message); return; }
-                    s.description = newDesc;
+                    var res = await sb.from("sessions").update({ is_completed: !isDone }).eq("id", s.id);
+                    if (res.error) {
+                      var m = (res.error.code === "42703" || String(res.error.message || "").indexOf("is_completed") !== -1)
+                        ? "Run supabase-ready/security_hardening.sql in Supabase SQL Editor first."
+                        : "Error: " + res.error.message;
+                      say(m);
+                      return;
+                    }
+                    s.is_completed = !isDone;
                     await loadDbData();
                     render();
                     say(isDone ? "Marked session as upcoming." : "Marked session as completed for cohort! ✓");
@@ -634,6 +691,8 @@ function tabSessions(main){
       fld("sm-date", "Date & time", {type:"datetime-local", value:s.starts_at ? new Date(s.starts_at).toISOString().slice(0, 16) : ""}),
       h("div", {class:"fld"}, h("label", {for:"sm-desc"}, "Short description / Syllabus"), h("textarea", {id:"sm-desc", style:"min-height:70px"}, clean)),
       fld("sm-rec", "Recording URL", {type:"url", value:s.recording_url || ""}),
+      h("div", {class:"fld"}, h("label", {for:"sm-notes"}, "Official Study Notes (shown to students)"), h("textarea", {id:"sm-notes", style:"min-height:95px", placeholder:"Add cheatsheets, commands, links, or recap notes for this session..."}, s.study_notes || "")),
+      fld("sm-notes-url", "Notes / Slides URL (optional)", {type:"url", value:s.notes_url || "", placeholder:"https://docs.google.com/..."}),
       h("div", {class:"fld", style:"display:flex;align-items:center;gap:.6rem;margin-top:.4rem;padding:.5rem 0"},
         h("input", {id:"sm-completed", type:"checkbox", checked:isDone}),
         h("label", {for:"sm-completed", style:"cursor:pointer;font-weight:600;font-size:.85rem"}, "Mark session as completed for all students")
@@ -648,23 +707,51 @@ function tabSessions(main){
       ev.preventDefault();
       var isCompleted = $("sm-completed").checked;
       var rawDesc = cleanDesc($("sm-desc").value.trim());
-      var finalDesc = isCompleted ? (rawDesc ? rawDesc + "\n[COMPLETED]" : "[COMPLETED]") : rawDesc;
+      var rawRec = $("sm-rec").value.trim();
+      var rawNotesUrl = $("sm-notes-url").value.trim();
+      if (rawRec && !safeUrl(rawRec)) {
+        alert("Recording URL must start with https:// or http://");
+        return;
+      }
+      if (rawNotesUrl && !safeUrl(rawNotesUrl)) {
+        alert("Notes / Slides URL must start with https:// or http://");
+        return;
+      }
 
       var dataToSave = {
         workshop_id: selWid,
         title: $("sm-title").value.trim(),
         position: parseInt($("sm-pos").value) || 1,
         starts_at: $("sm-date").value ? new Date($("sm-date").value).toISOString() : null,
-        description: finalDesc,
-        recording_url: $("sm-rec").value.trim() || null
+        description: rawDesc,
+        recording_url: rawRec ? safeUrl(rawRec) : null,
+        study_notes: $("sm-notes").value.trim() || null,
+        notes_url: rawNotesUrl ? safeUrl(rawNotesUrl) : null,
+        is_completed: isCompleted
       };
 
       if (edit) {
         var res = await sb.from("sessions").update(dataToSave).eq("id", s.id);
-        if (res.error) { alert("Error: " + res.error.message); return; }
+        if (res.error) {
+          var em = String(res.error.message || "");
+          if (em.indexOf("study_notes") !== -1 || em.indexOf("notes_url") !== -1) {
+            alert("Run supabase-ready/enable_all_features.sql in Supabase SQL Editor first to add study_notes and notes_url columns.");
+          } else {
+            alert("Error: " + res.error.message);
+          }
+          return;
+        }
       } else {
         var res = await sb.from("sessions").insert(dataToSave);
-        if (res.error) { alert("Error: " + res.error.message); return; }
+        if (res.error) {
+          var em2 = String(res.error.message || "");
+          if (em2.indexOf("study_notes") !== -1 || em2.indexOf("notes_url") !== -1) {
+            alert("Run supabase-ready/enable_all_features.sql in Supabase SQL Editor first to add study_notes and notes_url columns.");
+          } else {
+            alert("Error: " + res.error.message);
+          }
+          return;
+        }
       }
 
       await loadDbData();
@@ -708,12 +795,14 @@ function tabLiveLinks(main){
             h("button", {class:"btn sm", onclick:async function(){
               var val = inp.value.trim();
               if (val) {
+                var cleanLive = safeUrl(val);
+                if (!cleanLive) return setMsg(msg, "Live URL must start with https:// or http://", false);
                 var res = await sb.from("workshop_links").upsert({
                   workshop_id: w.id,
-                  live_url: val
+                  live_url: cleanLive
                 }, { onConflict: "workshop_id" });
                 if (res.error) return setMsg(msg, res.error.message, false);
-                DB.live_links[w.id] = val;
+                DB.live_links[w.id] = cleanLive;
                 setMsg(msg, "Link saved to database ✓", true);
               } else {
                 await sb.from("workshop_links").delete().eq("workshop_id", w.id);
@@ -783,6 +872,12 @@ function tabCompetitions(main){
                 if (res.error) { say(res.error.message); return; }
                 c.status = "closed"; render(); say("Closed: " + c.title);
               }}, "Close") : null,
+              c.status !== "locked" ? h("button", {class:"btn sm line", onclick:async function(){
+                var res = await sb.from("competitions").update({ status:"locked" }).eq("id", c.id);
+                if (res.error) { say(res.error.message); return; }
+                c.status = "locked"; render(); say("Locked: " + c.title);
+              }}, "Lock") : null,
+              h("button", {class:"btn sm line", onclick:function(){ showTab("submissions"); }}, "View Submissions (" + DB.submissions.filter(function(sub){ return sub.competition_id === c.id; }).length + ")"),
               h("button", {class:"btn sm danger", onclick:async function(){
                 if (!confirm("Delete competition '" + c.title + "' from Supabase?")) return;
                 var res = await sb.from("competitions").delete().eq("id", c.id);
@@ -865,6 +960,231 @@ function tabCompetitions(main){
 }
 
 /* ══════════════════════════════════════════════
+   TAB: SUBMISSIONS
+══════════════════════════════════════════════ */
+function csvCell(val){
+  var s = String(val == null ? "" : val);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+function tabSubmissions(main){
+  var allComps = [];
+  DB.workshops.forEach(function(w){
+    (DB.competitions[w.id] || []).forEach(function(c){
+      allComps.push({ comp: c, workshop: w });
+    });
+  });
+  var selCid = allComps[0] ? allComps[0].comp.id : "";
+
+  function studentById(id){
+    return DB.students.find(function(s){ return s.id === id; }) || { full_name: "Unknown", email: "" };
+  }
+
+  function render(){
+    main.replaceChildren();
+    var cSel = h("select", {style:"font:inherit;border:2px solid var(--ink);border-radius:8px;padding:.4rem .7rem;background:var(--bg);color:var(--ink)"},
+      allComps.map(function(item){
+        var o = h("option", {value:item.comp.id}, "Lv " + pad2(item.workshop.level_no) + " — " + item.comp.title);
+        if (item.comp.id === selCid) o.selected = true;
+        return o;
+      })
+    );
+    cSel.addEventListener("change", function(){ selCid = cSel.value; render(); });
+
+    var activeItem = allComps.find(function(x){ return x.comp.id === selCid; });
+    var fields = (activeItem && Array.isArray(activeItem.comp.fields)) ? activeItem.comp.fields : [];
+    var rows = DB.submissions.filter(function(s){ return s.competition_id === selCid; });
+
+    function exportCsv(){
+      if (!rows.length) return say("No submissions to export.");
+      var headers = ["Student", "Email", "Submitted", "Updated"].concat(fields.map(function(f){ return f.label || f.key; }));
+      var lines = [headers.map(csvCell).join(",")];
+      rows.forEach(function(sub){
+        var stu = studentById(sub.user_id);
+        var ans = sub.answers || {};
+        var cols = [stu.full_name, stu.email, sub.created_at, sub.updated_at].concat(fields.map(function(f){ return ans[f.key] || ""; }));
+        lines.push(cols.map(csvCell).join(","));
+      });
+      var blob = new Blob([lines.join("\n")], {type:"text/csv;charset=utf-8"});
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "submissions.csv";
+      a.click();
+      setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
+    }
+
+    main.append(
+      h("div", {class:"row", style:"justify-content:space-between;margin-bottom:1.2rem;flex-wrap:wrap;gap:.6rem"},
+        h("h2", null, "Submissions (" + rows.length + ")"),
+        h("div", {class:"row"},
+          h("button", {class:"btn sm line", onclick:async function(){ await loadDbData(); render(); say("Refreshed!"); }}, "↻ Refresh"),
+          rows.length ? h("button", {class:"btn sm success", onclick:exportCsv}, "Export CSV ↓") : null
+        )
+      ),
+      allComps.length
+        ? h("div", {class:"row", style:"margin-bottom:1rem"}, h("b", null, "Challenge:"), cSel)
+        : h("p", {style:"color:var(--muted)"}, "No competitions created yet."),
+      rows.length ? h("div", {class:"stack"}, rows.map(function(sub){
+        var stu = studentById(sub.user_id);
+        var ans = sub.answers || {};
+        var keys = fields.length ? fields : Object.keys(ans).map(function(k){ return { key:k, label:k, type:"short" }; });
+        return h("div", {class:"panel"},
+          h("div", {class:"row", style:"justify-content:space-between;margin-bottom:.6rem;flex-wrap:wrap;gap:.5rem"},
+            h("div", null,
+              h("b", {style:"font-size:1.05rem"}, stu.full_name),
+              h("span", {class:"mono", style:"margin-left:.6rem"}, stu.email || "")
+            ),
+            h("span", {class:"mono"}, "Updated: " + fmt(sub.updated_at || sub.created_at))
+          ),
+          h("div", {style:"display:grid;gap:.45rem;margin:.7rem 0"}, keys.map(function(f){
+            var val = ans[f.key] || "";
+            var u = safeUrl(val);
+            return h("div", null,
+              h("span", {class:"mono", style:"display:block;font-weight:700"}, f.label || f.key),
+              u
+                ? h("a", {class:"link", href:u, target:"_blank", rel:"noopener noreferrer"}, val)
+                : h("span", {style:"white-space:pre-wrap;font-size:.92rem"}, val || "—")
+            );
+          })),
+          h("div", {class:"row", style:"margin-top:.7rem"},
+            h("button", {class:"btn sm danger", onclick:async function(){
+              if (!confirm("Delete submission by '" + stu.full_name + "'?")) return;
+              var res = await sb.from("submissions").delete().eq("id", sub.id);
+              if (res.error) return say(res.error.message);
+              await loadDbData();
+              render();
+              say("Submission deleted.");
+            }}, "Delete")
+          )
+        );
+      })) : (allComps.length ? h("p", {style:"color:var(--muted);margin-top:1rem"}, "No submissions received for this challenge yet.") : null)
+    );
+  }
+
+  render();
+}
+
+/* ══════════════════════════════════════════════
+   TAB: DOUBTS
+══════════════════════════════════════════════ */
+function tabDoubts(main){
+  var selStatus = "all";
+  var selWid = "";
+
+  function sessionTitle(wid, sid){
+    var list = DB.sessions[wid] || [];
+    var s = list.find(function(x){ return x.id === sid; });
+    return s ? ("S" + pad2(s.position) + ": " + s.title) : "Session";
+  }
+
+  function render(){
+    main.replaceChildren();
+    var wSel = h("select", {style:"font:inherit;border:2px solid var(--ink);border-radius:8px;padding:.4rem .7rem;background:var(--bg);color:var(--ink)"},
+      [h("option", {value:""}, "All Workshops")].concat(DB.workshops.map(function(w){
+        var o = h("option", {value:w.id}, "Lv " + pad2(w.level_no) + " — " + w.title);
+        if (w.id === selWid) o.selected = true;
+        return o;
+      }))
+    );
+    wSel.addEventListener("change", function(){ selWid = wSel.value; render(); });
+
+    var stSel = h("select", {style:"font:inherit;border:2px solid var(--ink);border-radius:8px;padding:.4rem .7rem;background:var(--bg);color:var(--ink)"},
+      [{v:"all", l:"All Statuses"}, {v:"open", l:"Open"}, {v:"answered", l:"Answered"}, {v:"closed", l:"Closed"}].map(function(opt){
+        var o = h("option", {value:opt.v}, opt.l);
+        if (opt.v === selStatus) o.selected = true;
+        return o;
+      })
+    );
+    stSel.addEventListener("change", function(){ selStatus = stSel.value; render(); });
+
+    var filtered = DB.doubts.filter(function(d){
+      if (selWid && d.workshop_id !== selWid) return false;
+      if (selStatus !== "all" && d.status !== selStatus) return false;
+      return true;
+    });
+
+    main.append(
+      h("div", {class:"row", style:"justify-content:space-between;margin-bottom:1.2rem;flex-wrap:wrap;gap:.6rem"},
+        h("h2", null, "Student Doubts (" + filtered.length + ")"),
+        h("button", {class:"btn sm line", onclick:async function(){ await loadDbData(); render(); say("Refreshed!"); }}, "↻ Refresh")
+      ),
+      DB.doubtsMissing ? h("div", {class:"notice"},
+        h("b", null, "Setup step needed: "),
+        "Run supabase-ready/enable_all_features.sql in Supabase Dashboard → SQL Editor to enable the public.doubts table and official session notes."
+      ) : null,
+      h("div", {class:"row", style:"margin-bottom:1rem;flex-wrap:wrap"}, h("b", null, "Filter:"), wSel, stSel),
+      filtered.length ? h("div", {class:"stack"}, filtered.map(function(d){
+        var sUrl = safeUrl(d.screenshot_url);
+        return h("div", {class:"panel"},
+          h("div", {class:"row", style:"justify-content:space-between;margin-bottom:.5rem;flex-wrap:wrap;gap:.5rem"},
+            h("span", {class:"mono"}, (d.student_name || "Student") + " · " + wName(d.workshop_id) + " · " + sessionTitle(d.workshop_id, d.session_id) + " · " + fmt(d.created_at)),
+            h("span", {class:"badge " + (d.status === "answered" ? "pub" : d.status === "closed" ? "closed" : "draft")}, d.status)
+          ),
+          h("h3", {style:"margin-bottom:.35rem"}, d.question),
+          d.details ? h("p", {style:"white-space:pre-wrap;color:var(--muted);font-size:.9rem;margin-bottom:.6rem"}, d.details) : null,
+          sUrl ? h("p", {style:"margin-bottom:.6rem"}, h("a", {class:"link", href:sUrl, target:"_blank", rel:"noopener noreferrer"}, "View Attachment ↗")) : null,
+          d.answer ? h("div", {style:"padding:.75rem;border-left:4px solid var(--green);background:var(--bg);border-radius:6px;margin-bottom:.7rem"},
+            h("span", {class:"mono", style:"color:var(--green);font-weight:700;display:block;margin-bottom:.2rem"}, "ANSWER"),
+            h("p", {style:"white-space:pre-wrap;font-size:.9rem"}, d.answer)
+          ) : null,
+          h("div", {class:"row"},
+            h("button", {class:"btn sm success", onclick:function(){ answerModal(d); }}, d.answer ? "Edit Answer" : "Reply / Answer"),
+            d.status !== "closed"
+              ? h("button", {class:"btn sm warn", onclick:async function(){
+                  var r = await sb.from("doubts").update({ status:"closed" }).eq("id", d.id);
+                  if (r.error) return say(r.error.message);
+                  d.status = "closed"; render(); say("Doubt closed.");
+                }}, "Close")
+              : h("button", {class:"btn sm line", onclick:async function(){
+                  var r = await sb.from("doubts").update({ status: d.answer ? "answered" : "open" }).eq("id", d.id);
+                  if (r.error) return say(r.error.message);
+                  d.status = d.answer ? "answered" : "open"; render(); say("Doubt reopened.");
+                }}, "Reopen"),
+            h("button", {class:"btn sm danger", onclick:async function(){
+              if (!confirm("Delete this doubt permanently?")) return;
+              var r = await sb.from("doubts").delete().eq("id", d.id);
+              if (r.error) return say(r.error.message);
+              await loadDbData(); render(); say("Doubt deleted.");
+            }}, "Delete")
+          )
+        );
+      })) : h("p", {style:"color:var(--muted);margin-top:1rem"}, DB.doubtsMissing ? "Run enable_all_features.sql first." : "No doubts match this filter.")
+    );
+  }
+
+  function answerModal(d){
+    var form = h("form", null,
+      h("p", {style:"font-weight:600;margin-bottom:.6rem"}, d.question),
+      d.details ? h("p", {class:"mono", style:"margin-bottom:.8rem;white-space:pre-wrap"}, d.details) : null,
+      h("div", {class:"fld"},
+        h("label", {for:"dm-ans"}, "Mentor Answer"),
+        h("textarea", {id:"dm-ans", required:true, maxlength:"4000", style:"min-height:110px"}, d.answer || "")
+      ),
+      selectFld("dm-status", "Status", [{v:"answered", l:"Answered"}, {v:"open", l:"Open"}, {v:"closed", l:"Closed"}], d.status === "closed" ? "closed" : "answered"),
+      h("div", {class:"modal-footer"},
+        h("button", {class:"btn line", type:"button", onclick:closeModal}, "Cancel"),
+        h("button", {class:"btn", type:"submit"}, "Save Answer")
+      )
+    );
+    form.addEventListener("submit", async function(ev){
+      ev.preventDefault();
+      var ans = $("dm-ans").value.trim();
+      var st = $("dm-status").value;
+      var res = await sb.from("doubts").update({ answer: ans, status: st }).eq("id", d.id);
+      if (res.error) return alert("Error: " + res.error.message);
+      await loadDbData();
+      closeModal();
+      render();
+      say("Answer saved!");
+    });
+    showModal([h("h3", null, "Reply to Doubt — " + (d.student_name || "Student")), form]);
+  }
+
+  render();
+}
+
+/* ══════════════════════════════════════════════
    TAB: STUDENTS
 ══════════════════════════════════════════════ */
 function tabStudents(main){
@@ -887,11 +1207,12 @@ function tabStudents(main){
           h("th", null, "Actions")
         )),
         h("tbody", null, DB.students.map(function(stu){
+          var wa = safeWaUrl(stu.phone);
           return h("tr", null,
             h("td", null, h("b", null, stu.full_name)),
             h("td", null, stu.year || "—"),
             h("td", null, stu.enrolled.map(wName).join(", ") || "None"),
-            h("td", null, stu.phone ? h("a", {href:"https://wa.me/91" + stu.phone, target:"_blank", class:"link"}, stu.phone) : h("span", {class:"mono"}, "—")),
+            h("td", null, wa ? h("a", {href:wa, target:"_blank", rel:"noopener noreferrer", class:"link"}, stu.phone) : h("span", {class:"mono"}, stu.phone || "—")),
             h("td", null, h("span", {class:"mono", title:stu.why || ""}, (stu.why && stu.why.length > 30) ? stu.why.slice(0, 30) + "…" : (stu.why || "—"))),
             h("td", null, h("span", {class:"mono"}, fmtDate(stu.joined))),
             h("td", null, h("span", {class:"badge " + (stu.role === "admin" ? "admin" : "locked")}, stu.role)),
@@ -899,19 +1220,11 @@ function tabStudents(main){
               stu.role !== "admin"
                 ? h("button", {class:"btn sm warn", onclick:async function(){
                     var res = await sb.rpc("set_user_role", { target_user: stu.id, new_role: "admin" });
-                    if (res.error) {
-                      // Fallback to direct table update if RPC not applied yet
-                      res = await sb.from("profiles").update({ role:"admin" }).eq("id", stu.id);
-                    }
                     if (res.error) { say(res.error.message); return; }
                     stu.role = "admin"; render(); say("Promoted to admin: " + stu.full_name);
                   }}, "Make Admin")
                 : h("button", {class:"btn sm line", onclick:async function(){
                     var res = await sb.rpc("set_user_role", { target_user: stu.id, new_role: "student" });
-                    if (res.error) {
-                      // Fallback to direct table update if RPC not applied yet
-                      res = await sb.from("profiles").update({ role:"student" }).eq("id", stu.id);
-                    }
                     if (res.error) { say(res.error.message); return; }
                     stu.role = "student"; render(); say("Removed admin: " + stu.full_name);
                   }}, "Remove Admin")
@@ -956,10 +1269,11 @@ function tabRegistrations(main){
             h("th", null, "Joined")
           )),
           h("tbody", null, enrolledStudents.map(function(stu){
+            var wa = safeWaUrl(stu.phone);
             return h("tr", null,
               h("td", null, h("b", null, stu.full_name)),
               h("td", null, stu.year || "—"),
-              h("td", null, stu.phone ? h("a", {href:"https://wa.me/91" + stu.phone, target:"_blank", class:"link"}, stu.phone) : h("span", {class:"mono"}, "—")),
+              h("td", null, wa ? h("a", {href:wa, target:"_blank", rel:"noopener noreferrer", class:"link"}, stu.phone) : h("span", {class:"mono"}, stu.phone || "—")),
               h("td", null, h("span", {class:"mono"}, fmtDate(stu.joined)))
             );
           }))
@@ -1008,16 +1322,22 @@ function tabChangePassword(main){
   var form = h("form", {class:"panel", style:"max-width:480px"},
     h("h3", {style:"margin-bottom:.5rem"}, "Change Admin Password"),
     h("p", {style:"color:var(--muted);font-size:.85rem;margin-bottom:1.2rem"},
-      "Account: <b>" + (adminUser ? adminUser.email : "Admin") + "</b>.<br>Type your new password below to update it directly in Supabase."
+      "Account: ",
+      h("b", null, adminUser ? adminUser.email : "Admin"),
+      ".",
+      h("br"),
+      "Re-enter your current password and choose a new password to update it in Supabase."
     ),
-    fld("np-1", "New Password", {type:"password", required:true, minlength:"8", placeholder:"Min. 8 characters"}),
-    fld("np-2", "Confirm New Password", {type:"password", required:true, minlength:"8", placeholder:"Repeat new password"}),
+    fld("np-cur", "Current Password", {type:"password", required:true, autocomplete:"current-password", placeholder:"Current password"}),
+    fld("np-1", "New Password", {type:"password", required:true, minlength:"8", autocomplete:"new-password", placeholder:"Min. 8 characters"}),
+    fld("np-2", "Confirm New Password", {type:"password", required:true, minlength:"8", autocomplete:"new-password", placeholder:"Repeat new password"}),
     h("button", {class:"btn", type:"submit", style:"margin-top:.4rem"}, "Update Password ▶"),
     msg
   );
 
   form.addEventListener("submit", async function(ev){
     ev.preventDefault();
+    var curPw = $("np-cur").value;
     var p1 = $("np-1").value;
     var p2 = $("np-2").value;
     if (p1 !== p2) {
@@ -1027,12 +1347,18 @@ function tabChangePassword(main){
       return setMsg(msg, "Password must be at least 8 characters.", false);
     }
 
-    setMsg(msg, "Updating password in Supabase...");
+    setMsg(msg, "Verifying current password...");
     try {
+      var reauth = await sb.auth.signInWithPassword({ email: adminUser.email, password: curPw });
+      if (reauth.error) {
+        return setMsg(msg, "Current password is incorrect.", false);
+      }
+      setMsg(msg, "Updating password in Supabase...");
       var res = await sb.auth.updateUser({ password: p1 });
       if (res.error) {
         setMsg(msg, res.error.message, false);
       } else {
+        $("np-cur").value = "";
         $("np-1").value = "";
         $("np-2").value = "";
         setMsg(msg, "Password updated successfully in database! ✓", true);
